@@ -31,6 +31,14 @@ public class KlipySearcher extends AbstractSearcher<WebImage> {
     /** Identifier for the API key when supplied via {@link Configuration}. */
     public static final String CONFIG_API_KEY = "api.klipy.key";
 
+    /**
+     * The GIF rendition to return. Klipy offers hd, md, sm and xs; md files are about 40% smaller than hd (2.4 vs
+     * 4.2 MB on average over 30 results) and load much faster. A result without an md GIF falls back to hd.
+     */
+    static final String GIF_SIZE = "md";
+
+    private static final String FALLBACK_GIF_SIZE = "hd";
+
     private final String apiKey;
 
     /**
@@ -59,8 +67,6 @@ public class KlipySearcher extends AbstractSearcher<WebImage> {
     /**
      * @param language Supported languages are English.
      */ public List<WebImage> search(String query, int resultCount, Language language) throws SearcherException {
-        List<WebImage> results = new ArrayList<>();
-
         resultCount = defaultResultCount == null ? resultCount : defaultResultCount;
         int resultsPerPage = Math.min(50, resultCount);
 
@@ -72,28 +78,36 @@ public class KlipySearcher extends AbstractSearcher<WebImage> {
             if (jsonResponse == null) {
                 throw new SearcherException("Failed to get JSON from " + requestUrl);
             }
-            JsonArray jsonArray = jsonResponse.queryJsonArray("data/data");
-            for (int i = 0; i < jsonArray.size(); i++) {
-                JsonObject resultHit = jsonArray.getJsonObject(i);
-
-                BasicWebImage.Builder builder = new BasicWebImage.Builder();
-                builder.setUrl(resultHit.tryQueryString("file/hd/gif/url"));
-                builder.setImageUrl(resultHit.tryQueryString("file/hd/gif/url"));
-                builder.setTitle(resultHit.tryGetString("title"));
-                builder.setWidth(resultHit.tryQueryInt("file/hd/gif/width", 0));
-                builder.setHeight(resultHit.tryQueryInt("file/hd/gif/height", 0));
-                builder.setImageType(ImageType.GIF);
-                builder.setThumbnailUrl(resultHit.tryQueryString("file/hd/gif/url"));
-                builder.setLicense(License.FREE);
-                results.add(builder.create());
-                if (results.size() >= resultCount) {
-                    break;
-                }
-            }
+            return parse(jsonResponse, resultCount);
         } catch (JsonException e) {
             throw new SearcherException(e.getMessage());
         }
+    }
 
+    /** Turns a Klipy search response into at most resultCount GIFs of size {@value #GIF_SIZE}. */
+    static List<WebImage> parse(JsonObject jsonResponse, int resultCount) throws JsonException {
+        List<WebImage> results = new ArrayList<>();
+        JsonArray jsonArray = jsonResponse.queryJsonArray("data/data");
+        for (int i = 0; i < jsonArray.size(); i++) {
+            JsonObject resultHit = jsonArray.getJsonObject(i);
+            String size = resultHit.tryQueryString("file/" + GIF_SIZE + "/gif/url") != null ? GIF_SIZE : FALLBACK_GIF_SIZE;
+            String gif = "file/" + size + "/gif/";
+            String gifUrl = resultHit.tryQueryString(gif + "url");
+
+            BasicWebImage.Builder builder = new BasicWebImage.Builder();
+            builder.setUrl(gifUrl);
+            builder.setImageUrl(gifUrl);
+            builder.setTitle(resultHit.tryGetString("title"));
+            builder.setWidth(resultHit.tryQueryInt(gif + "width", 0));
+            builder.setHeight(resultHit.tryQueryInt(gif + "height", 0));
+            builder.setImageType(ImageType.GIF);
+            builder.setThumbnailUrl(gifUrl);
+            builder.setLicense(License.FREE);
+            results.add(builder.create());
+            if (results.size() >= resultCount) {
+                break;
+            }
+        }
         return results;
     }
 

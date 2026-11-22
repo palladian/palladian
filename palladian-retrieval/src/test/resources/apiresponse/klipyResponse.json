@@ -1,0 +1,31 @@
+{
+  "result": true,
+  "data": {
+    "data": [
+      {
+        "id": 1,
+        "title": "Happy Dog",
+        "file": {
+          "hd": {"gif": {"url": "https://static.klipy.com/ii/a/hd-dog.gif", "width": 498, "height": 474, "size": 6773792}},
+          "md": {"gif": {"url": "https://static.klipy.com/ii/a/md-dog.gif", "width": 640, "height": 610, "size": 3007261}},
+          "sm": {"gif": {"url": "https://static.klipy.com/ii/a/sm-dog.gif", "width": 220, "height": 210, "size": 560767}}
+        }
+      },
+      {
+        "id": 2,
+        "title": "Old Cat",
+        "file": {
+          "hd": {"gif": {"url": "https://static.klipy.com/ii/b/hd-cat.gif", "width": 415, "height": 498, "size": 13226613}}
+        }
+      },
+      {
+        "id": 3,
+        "title": "Pizza",
+        "file": {
+          "hd": {"gif": {"url": "https://static.klipy.com/ii/c/hd-pizza.gif", "width": 498, "height": 281, "size": 1400000}},
+          "md": {"gif": {"url": "https://static.klipy.com/ii/c/md-pizza.gif", "width": 498, "height": 281, "size": 600000}}
+        }
+      }
+    ]
+  }
+}
