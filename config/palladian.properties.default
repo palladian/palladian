@@ -57,6 +57,14 @@ api.webknox.apiKey = 00143c39ce3838f9e690175c41c1fc15
 
 api.youtube.key =
 
+# Openverse (https://api.openverse.org/v1/#tag/auth), used by OpenverseImageSearcher and
+# OpenverseAudioSearcher. Optional: without credentials the searchers work, but are limited to the
+# anonymous quota of 20 requests/minute and 200/day, counted per IP and therefore shared with
+# everyone else behind the same address. Register at /v1/auth_tokens/register/ and verify the email
+# for 100/minute and 10,000/day; the client secret cannot be retrieved again afterwards.
+api.openverse.client_id =
+api.openverse.client_secret =
+
 ######################## Feed ########################
 
 # number of threads in the pool for the FeedReader

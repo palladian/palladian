@@ -1,5 +1,6 @@
 package ws.palladian.retrieval.search;
 
+import ws.palladian.helper.nlp.StringHelper;
 import ws.palladian.persistence.json.JsonArray;
 import ws.palladian.persistence.json.JsonException;
 import ws.palladian.persistence.json.JsonObject;
@@ -52,6 +53,11 @@ public abstract class AbstractOpenverseSearcher<T extends WebContent> extends Ab
     private static final int MAX_PER_PAGE_UNAUTHENTICATED = 20;
     private static final int MAX_PER_PAGE_AUTHENTICATED = 50;
 
+    private static final int HTTP_STATUS_TOO_MANY_REQUESTS = 429;
+
+    /** Error response bodies are cut off after this many characters when put into an exception message. */
+    private static final int MAX_ERROR_BODY_LENGTH = 500;
+
     private String licenses = "all-cc,commercial";
 
     /** If null, search all sources. */
@@ -87,16 +93,21 @@ public abstract class AbstractOpenverseSearcher<T extends WebContent> extends Ab
 
         for (int page = 1; page <= pagesNeeded; page++) {
             String requestUrl = buildRequest(query.getText(), page, Math.min(maxPerPage, resultCount - results.size()));
+            HttpResult httpResult;
             try {
                 var requestBuilder = new HttpRequest2Builder(HttpMethod.GET, requestUrl);
                 if (accessToken != null) {
                     requestBuilder.addHeader("Authorization", "Bearer " + accessToken);
                 }
-                var jsonResponse = HttpRetrieverFactory.getHttpRetriever().execute(requestBuilder.create());
-                if (jsonResponse.errorStatus()) {
-                    throw new SearcherException("Failed to get JSON from " + requestUrl);
-                }
-                JsonObject json = new JsonObject(jsonResponse.getStringContent(StandardCharsets.UTF_8));
+                httpResult = HttpRetrieverFactory.getHttpRetriever().execute(requestBuilder.create());
+            } catch (HttpException e) {
+                throw new SearcherException("HTTP error while requesting " + requestUrl, e);
+            }
+            if (httpResult.errorStatus()) {
+                throw createErrorStatusException(requestUrl, httpResult);
+            }
+            try {
+                JsonObject json = new JsonObject(httpResult.getStringContent(StandardCharsets.UTF_8));
                 if (totalAvailableResults == null) {
                     totalAvailableResults = json.tryGetLong("result_count");
                 }
@@ -111,7 +122,8 @@ public abstract class AbstractOpenverseSearcher<T extends WebContent> extends Ab
                     }
                 }
             } catch (Exception e) {
-                throw new SearcherException(e);
+                throw new SearcherException(
+                        "Could not parse JSON from " + requestUrl + ": " + StringHelper.shortenEllipsis(httpResult.getStringContent(StandardCharsets.UTF_8), MAX_ERROR_BODY_LENGTH), e);
             }
         }
 
@@ -119,6 +131,35 @@ public abstract class AbstractOpenverseSearcher<T extends WebContent> extends Ab
     }
 
     protected abstract T parseResult(JsonObject json);
+
+    /**
+     * Build an exception for an HTTP error status. The status code and (a shortened) response body are part of the
+     * message, so that the actual cause is visible -- the most common one being the rate limit, which is rather tight
+     * for anonymous requests (20 per minute and 200 per day per IP).
+     */
+    private static SearcherException createErrorStatusException(String requestUrl, HttpResult httpResult) {
+        var statusCode = httpResult.getStatusCode();
+        var message = "Failed to get JSON from " + requestUrl + ": HTTP status " + statusCode + ", "
+                + StringHelper.shortenEllipsis(httpResult.getStringContent(StandardCharsets.UTF_8), MAX_ERROR_BODY_LENGTH);
+        if (statusCode == HTTP_STATUS_TOO_MANY_REQUESTS) {
+            return new RateLimitedException(message, parseRetryAfterSeconds(httpResult));
+        }
+        return new SearcherException(message);
+    }
+
+    /** @return The value of the Retry-After header in seconds, or <code>null</code> if there is none we understand. */
+    private static Integer parseRetryAfterSeconds(HttpResult httpResult) {
+        var retryAfter = httpResult.getHeaderString("Retry-After");
+        if (retryAfter == null) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(retryAfter.trim());
+        } catch (NumberFormatException e) {
+            // the header may also hold an HTTP date, which we do not bother to parse here
+            return null;
+        }
+    }
 
     private String getAccessToken() throws SearcherException {
         if (accessToken != null && accessTokenExpirationTs != null && System.currentTimeMillis() < accessTokenExpirationTs) {
