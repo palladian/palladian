@@ -266,6 +266,39 @@ public class CascadingDocumentRetriever extends JsEnabledDocumentRetriever {
 
     static final int DEFAULT_RENDER_WATCHDOG_GRACE_SECONDS = 15;
 
+    /**
+     * The deadline argument of {@link #getWebDocument(String, List, Thread, Consumer, boolean, long)} that means "none":
+     * every stage runs as long as it takes, which is what every other overload does.
+     */
+    public static final long NO_DEADLINE = Long.MAX_VALUE;
+
+    /**
+     * Start of the {@code resolvingExplanation} line written when a deadline stopped the cascade. Callers test for it
+     * with {@link #stoppedByDeadline(List)} to tell "the page could not be fetched in time" from "it could not be fetched".
+     */
+    public static final String DEADLINE_EXPLANATION_PREFIX = "deadline reached";
+
+    /**
+     * Under a deadline, a cloud (paid) stage starts only if at least this much time is left. A paid request started a
+     * few seconds before the deadline would almost always be abandoned unanswered, yet still billed.
+     */
+    private int minimumCloudStageSeconds = DEFAULT_MINIMUM_CLOUD_STAGE_SECONDS;
+
+    static final int DEFAULT_MINIMUM_CLOUD_STAGE_SECONDS = 10;
+
+    // runs a cloud stage under a deadline, so the cascade can stop waiting for it; the stage itself is not interrupted
+    private static final ExecutorService CLOUD_DEADLINE_EXEC = Executors.newCachedThreadPool(new ThreadFactory() {
+        private final ThreadFactory delegate = Executors.defaultThreadFactory();
+
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = delegate.newThread(r);
+            t.setName("cascade-cloud-deadline-" + t.getId());
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
     // separate executor used only for applying a hard timeout to rendering work
     private static final ExecutorService RENDER_WATCHDOG_EXEC = Executors.newCachedThreadPool(new ThreadFactory() {
         private final ThreadFactory delegate = Executors.defaultThreadFactory();
@@ -545,12 +578,38 @@ public class CascadingDocumentRetriever extends JsEnabledDocumentRetriever {
 
     public Document getWebDocument(String url, List<String> resolvingExplanation, Thread thread, Consumer<Pair<WebDocumentRetriever, Document>> retrieverDocumentCallback,
             boolean mustBeRendering) {
+        return getWebDocument(url, resolvingExplanation, thread, retrieverDocumentCallback, mustBeRendering, NO_DEADLINE);
+    }
+
+    /**
+     * Fetch {@code url} through the stages, stopping at {@code deadlineMillis}, for a caller that has to answer someone
+     * by then (an API request behind a proxy timeout).
+     * <p>
+     * Once the deadline has passed no further stage starts, and a call made after it starts none at all. The first,
+     * plain stage otherwise always runs; it is bounded by its own HTTP timeouts. A rendering stage is skipped unless its
+     * own timeouts (driver poll, page load, challenge wait) still fit before the deadline: it is local and free, and
+     * cutting it short would cost a Chrome. Each cloud stage is then judged on its own: it starts only if at least
+     * {@link #getMinimumCloudStageSeconds()} are left, and the cascade waits for it at most until the deadline; one still
+     * running then is abandoned (it finishes in the background, its result is dropped, and it is recorded as a failure
+     * that does not pause the stage) and no later stage starts.
+     *
+     * @param deadlineMillis Absolute time ({@link System#currentTimeMillis()}) to stop at, {@link #NO_DEADLINE} for none.
+     * @return The document as without a deadline, but {@code null} if the deadline kept a stage from running and no
+     *         stage produced a good document; {@link #stoppedByDeadline(List)} then reports it.
+     */
+    public Document getWebDocument(String url, List<String> resolvingExplanation, Thread thread, Consumer<Pair<WebDocumentRetriever, Document>> retrieverDocumentCallback,
+            boolean mustBeRendering, long deadlineMillis) {
         if (resolvingExplanation == null) {
             resolvingExplanation = new ArrayList<>();
         }
 
         StopWatch stopWatch = new StopWatch();
         Document document = null;
+
+        if (deadlineMillis != NO_DEADLINE && System.currentTimeMillis() >= deadlineMillis) {
+            noteDeadlineStop(url, "not starting any stage", stopWatch, resolvingExplanation);
+            return null;
+        }
 
         // try normal document retriever
         boolean goodDocument = false;
@@ -584,25 +643,41 @@ public class CascadingDocumentRetriever extends JsEnabledDocumentRetriever {
             LOGGER.info("Made request with DocumentRetriever to " + url + " - goodDocument: " + goodDocument + " - time: " + stopWatch.getElapsedTimeString());
         }
 
+        // set once a rendering stage was skipped because its timeouts no longer fit; the cloud stages still get their own check
+        boolean renderingSkippedForDeadline = false;
+        // set once the cascade stopped early (deadline or interrupt): no later stage runs
+        boolean stopped = false;
+
         // read the volatile once: a health-check thread may swap the pool (incl. to null) mid-request
         RenderingDocumentRetrieverPool cloakPool = cloakBrowserDocumentRetrieverPool;
         if (!goodDocument && cloakPool != null && shouldMakeRequest(CLOAK_POOL_TRACKER_KEY) && !shouldSkipLocalRetrievalForDomain(url)) {
             String label = cloakPool.getClass().getSimpleName();
-            RenderingPoolResult r = tryRenderingPool(cloakPool, CLOAK_POOL_TRACKER_KEY, label, url, thread, stopWatch, resolvingExplanation, retrieverDocumentCallback);
-            if (r.document != null) {
-                document = r.document;
+            if (renderingFitsBeforeDeadline(deadlineMillis)) {
+                RenderingPoolResult r = tryRenderingPool(cloakPool, CLOAK_POOL_TRACKER_KEY, label, url, thread, stopWatch, resolvingExplanation, retrieverDocumentCallback);
+                if (r.document != null) {
+                    document = r.document;
+                }
+                goodDocument = r.goodDocument;
+            } else {
+                renderingSkippedForDeadline = true;
+                noteDeadlineStop(url, "skipping " + label + ", its timeouts no longer fit", stopWatch, resolvingExplanation);
             }
-            goodDocument = r.goodDocument;
         }
 
-        if (!goodDocument && renderingDocumentRetrieverPool != null && shouldMakeRequest(RenderingDocumentRetrieverPool.class.getName()) && !shouldSkipLocalRetrievalForDomain(
-                url)) {
-            RenderingPoolResult r = tryRenderingPool(renderingDocumentRetrieverPool, RenderingDocumentRetrieverPool.class.getName(), "rendering js retriever", url, thread,
-                    stopWatch, resolvingExplanation, retrieverDocumentCallback);
-            if (r.document != null) {
-                document = r.document;
+        // the regular rendering stage has the same timeouts, so a cloak stage skipped for time means this one is too
+        if (!goodDocument && !renderingSkippedForDeadline && renderingDocumentRetrieverPool != null && shouldMakeRequest(RenderingDocumentRetrieverPool.class.getName())
+                && !shouldSkipLocalRetrievalForDomain(url)) {
+            if (renderingFitsBeforeDeadline(deadlineMillis)) {
+                RenderingPoolResult r = tryRenderingPool(renderingDocumentRetrieverPool, RenderingDocumentRetrieverPool.class.getName(), "rendering js retriever", url,
+                        thread, stopWatch, resolvingExplanation, retrieverDocumentCallback);
+                if (r.document != null) {
+                    document = r.document;
+                }
+                goodDocument = r.goodDocument;
+            } else {
+                renderingSkippedForDeadline = true;
+                noteDeadlineStop(url, "skipping rendering js retriever, its timeouts no longer fit", stopWatch, resolvingExplanation);
             }
-            goodDocument = r.goodDocument;
         }
 
         // A blacklisted domain must never reach the (paid/metered) cloud retrievers. The cheaper local
@@ -615,14 +690,39 @@ public class CascadingDocumentRetriever extends JsEnabledDocumentRetriever {
         }
 
         for (JsEnabledDocumentRetriever cloudDocumentRetriever : cloudDocumentRetrievers) {
-            if (!goodDocument && cloudDocumentRetriever != null && allowCloudRetrievers && cloudDocumentRetriever.shouldExtract(url)
+            if (!goodDocument && !stopped && cloudDocumentRetriever != null && allowCloudRetrievers && cloudDocumentRetriever.shouldExtract(url)
                     && shouldMakeRequest(cloudDocumentRetriever)) {
+                String label = cloudDocumentRetriever.getClass().getSimpleName();
+                long waitMillis = deadlineMillis == NO_DEADLINE ? Long.MAX_VALUE : deadlineMillis - System.currentTimeMillis();
+                if (waitMillis < TimeUnit.SECONDS.toMillis(minimumCloudStageSeconds)) {
+                    stopped = true;
+                    noteDeadlineStop(url, "not starting " + label + " or any later stage", stopWatch, resolvingExplanation);
+                    break;
+                }
                 if (thread != null) {
-                    thread.setName("Retrieving (" + cloudDocumentRetriever.getClass().getSimpleName() + "): " + url);
+                    thread.setName("Retrieving (" + label + "): " + url);
                 }
                 configure(cloudDocumentRetriever);
                 StopWatch stopWatch1 = new StopWatch();
-                document = cloudDocumentRetriever.getWebDocument(url);
+                if (deadlineMillis == NO_DEADLINE) {
+                    document = cloudDocumentRetriever.getWebDocument(url);
+                } else {
+                    CloudStageResult stage = fetchBeforeDeadline(cloudDocumentRetriever, url, waitMillis);
+                    if (stage.timedOut || stage.interrupted) {
+                        // the stage did not refuse the page, it just was not waited for: must not pause it
+                        recordRequest(cloudDocumentRetriever.getClass().getName(), RequestStats::recordFailureWithoutRun);
+                        stopped = true;
+                        if (stage.timedOut) {
+                            noteDeadlineStop(url, "abandoned " + label + " after " + stopWatch1.getElapsedTimeString() + ", not starting any later stage", stopWatch,
+                                    resolvingExplanation);
+                        } else {
+                            resolvingExplanation.add("interrupted while waiting for " + label + " after " + stopWatch1.getElapsedTimeString() + ", stopped");
+                            LOGGER.info("Interrupted while waiting for {} on {}, stopping the cascade", label, url);
+                        }
+                        break;
+                    }
+                    document = stage.document;
+                }
                 goodDocument = isGoodDocument(url, document);
 
                 if (goodDocument && retrieverDocumentCallback != null) {
@@ -645,11 +745,97 @@ public class CascadingDocumentRetriever extends JsEnabledDocumentRetriever {
             }
         }
 
+        if ((stopped || renderingSkippedForDeadline) && !goodDocument) {
+            // what the skipped stages would have answered is unknown: never hand on a page already judged bad
+            document = null;
+        }
+
         if (document != null) {
             callRetrieverCallback(document);
         }
 
         return document;
+    }
+
+    /**
+     * @return whether the deadline kept at least one stage of the cascade that wrote {@code resolvingExplanation} from
+     *         running (or from being waited for). Meaningful when that cascade returned {@code null}: the page might
+     *         have been fetched with more time.
+     */
+    public static boolean stoppedByDeadline(List<String> resolvingExplanation) {
+        if (resolvingExplanation == null) {
+            return false;
+        }
+        for (String line : resolvingExplanation) {
+            if (line != null && line.startsWith(DEADLINE_EXPLANATION_PREFIX)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a rendering stage started now would normally end before the deadline: driver poll, page load and the
+     * auto-solving challenge wait. The render watchdog's bound is a last resort for a hung driver, not the normal case.
+     */
+    boolean renderingFitsBeforeDeadline(long deadlineMillis) {
+        if (deadlineMillis == NO_DEADLINE) {
+            return true;
+        }
+        long normalSeconds = (long) Math.max(0, pollTimeoutSeconds) + Math.max(1, getTimeoutSeconds()) + Math.max(0, autoSolvingChallengeWaitSeconds);
+        return System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(normalSeconds) <= deadlineMillis;
+    }
+
+    private void noteDeadlineStop(String url, String what, StopWatch stopWatch, List<String> resolvingExplanation) {
+        resolvingExplanation.add(DEADLINE_EXPLANATION_PREFIX + " after " + stopWatch.getTotalElapsedTimeString() + ": " + what);
+        LOGGER.info("Deadline reached for {} after {}: {}", url, stopWatch.getTotalElapsedTimeString(), what);
+    }
+
+    /**
+     * One cloud stage run under a deadline: its document, or {@code timedOut} if the deadline came first, or
+     * {@code interrupted} if the waiting thread was interrupted.
+     */
+    private static final class CloudStageResult {
+        Document document;
+        boolean timedOut;
+        boolean interrupted;
+    }
+
+    /**
+     * Run a cloud stage on {@link #CLOUD_DEADLINE_EXEC} and wait for it at most {@code waitMillis}. A stage still running
+     * then is left to finish on its own, not interrupted: the paid request is already made, and interrupting it would
+     * save nothing. What the stage throws is thrown here, as when it runs on the caller's thread.
+     */
+    private static CloudStageResult fetchBeforeDeadline(final JsEnabledDocumentRetriever retriever, final String url, long waitMillis) {
+        CloudStageResult result = new CloudStageResult();
+        Future<Document> future = CLOUD_DEADLINE_EXEC.submit(() -> retriever.getWebDocument(url));
+        try {
+            result.document = future.get(Math.max(0, waitMillis), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            result.timedOut = true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            result.interrupted = true;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw new IllegalStateException(cause);
+        }
+        return result;
+    }
+
+    public int getMinimumCloudStageSeconds() {
+        return minimumCloudStageSeconds;
+    }
+
+    /** See {@link #minimumCloudStageSeconds}; only used under a deadline. */
+    public void setMinimumCloudStageSeconds(int minimumCloudStageSeconds) {
+        this.minimumCloudStageSeconds = minimumCloudStageSeconds;
     }
 
     private void configure(JsEnabledDocumentRetriever renderingDocumentRetriever) {
