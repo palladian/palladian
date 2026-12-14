@@ -10,6 +10,9 @@ import org.openqa.selenium.chrome.ChromeOptions;
 import org.openqa.selenium.firefox.FirefoxDriver;
 import org.openqa.selenium.firefox.FirefoxOptions;
 import org.openqa.selenium.firefox.FirefoxProfile;
+import org.openqa.selenium.logging.LogEntry;
+import org.openqa.selenium.logging.LogType;
+import org.openqa.selenium.logging.LoggingPreferences;
 import org.openqa.selenium.remote.CapabilityType;
 import org.openqa.selenium.remote.RemoteWebDriver;
 import org.openqa.selenium.remote.http.ClientConfig;
@@ -24,6 +27,7 @@ import ws.palladian.helper.StopWatch;
 import ws.palladian.helper.UrlHelper;
 import ws.palladian.helper.collection.CollectionHelper;
 import ws.palladian.helper.html.HtmlHelper;
+import ws.palladian.persistence.json.JsonObject;
 import ws.palladian.retrieval.helper.CookieAndAdCleanup;
 import ws.palladian.retrieval.parser.ParserFactory;
 import ws.palladian.retrieval.search.DocumentRetrievalTrial;
@@ -31,10 +35,14 @@ import ws.palladian.retrieval.search.DocumentRetrievalTrial;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.logging.Level;
 import java.util.regex.Pattern;
 
 /**
@@ -85,6 +93,23 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
      */
     private int maxConsecutiveDriverTimeouts = 0;
     private int consecutiveDriverTimeouts = 0;
+
+    /**
+     * Decides which URLs the browser may open (true = allowed): checked before navigating and for the URL the browser
+     * ended up on (redirects, script navigation). {@code null} allows all URLs.
+     */
+    private Predicate<String> urlFilter;
+
+    /**
+     * Decides which addresses the browser may have contacted for a page (true = allowed), for every response of the
+     * page including redirects and script requests. Unlike checking host names, this sees the address the browser
+     * really connected to, whatever DNS answered anybody else. Needs the performance log, see
+     * {@link #enableRemoteAddressLog(ChromeOptions)}. {@code null} does not check addresses.
+     */
+    private Predicate<InetAddress> remoteAddressFilter;
+
+    /** The first refused address contacted since the last navigation; while set, the current page is never used. */
+    private String refusedRemoteAddress;
 
     /**
      * Default constructor, doesn't force reloading pages when <code>goTo</code> with the current url is called.
@@ -353,6 +378,8 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
     }
 
     public void goTo(String url, boolean forceReload) {
+        checkUrl(url);
+        boolean navigationStarted = false;
         String currentUrl = "";
         try {
             currentUrl = Optional.ofNullable(driver.getCurrentUrl()).orElse("");
@@ -375,6 +402,8 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
             String domain = UrlHelper.getDomain(url, false, true);
             String currentDomain = UrlHelper.getDomain(currentUrl, false, true);
             if (!domain.equalsIgnoreCase(currentDomain)) { // first navigate to the domain so we can set cookies
+                startNavigation();
+                navigationStarted = true;
                 try {
                     driver.get(url);
                 } catch (NoSuchSessionException e) {
@@ -408,6 +437,9 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
         }
 
         if (forceReload || !currentUrl.equals(url)) {
+            if (!navigationStarted) {
+                startNavigation();
+            }
             try {
                 driver.get(url);
             } catch (NoSuchSessionException e) {
@@ -493,6 +525,8 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
             LOGGER.error("problem with waiting", e);
             abortIfRequired(url, e);
         }
+
+        verifyNavigation();
     }
 
     /**
@@ -528,11 +562,13 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
     }
 
     public void goTo(String url, ExpectedCondition<Boolean> condition, Integer timeoutInSeconds, boolean forceReload) {
+        checkUrl(url);
         try {
             if (forceReload || !driver.getCurrentUrl().equals(url)) {
                 if (!forceReload) {
                     LOGGER.info(driver.getCurrentUrl() + " x " + url);
                 }
+                startNavigation();
                 driver.get(url);
             }
         } catch (NoSuchSessionException e) {
@@ -589,6 +625,8 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
             // Throw exception to abort instead of continuing to potentially unstable state
             throw new RuntimeException("Wait for condition failed, aborting navigation to " + url, e);
         }
+
+        verifyNavigation();
     }
 
     /**
@@ -646,7 +684,175 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
             e.printStackTrace();
         }
 
+        // checked after reading the page: whatever the page did until then is covered, e.g. navigating somewhere after it loaded
+        String refusal = findRefusal();
+        if (refusal != null) {
+            LOGGER.warn("Not using the page {}: {}", document != null ? document.getDocumentURI() : null, refusal);
+            return null;
+        }
+
         return document;
+    }
+
+    /**
+     * Turn on the Chrome performance log (network events only) in the given options, which
+     * {@link #setRemoteAddressFilter(Predicate)} needs to see the addresses the browser connected to.
+     *
+     * @param options The options of the driver to be created.
+     */
+    public static void enableRemoteAddressLog(ChromeOptions options) {
+        LoggingPreferences loggingPreferences = new LoggingPreferences();
+        loggingPreferences.enable(LogType.PERFORMANCE, Level.ALL);
+        options.setCapability(ChromeOptions.LOGGING_PREFS, loggingPreferences);
+        Map<String, Object> perfLoggingPrefs = new HashMap<>();
+        perfLoggingPrefs.put("enableNetwork", true);
+        perfLoggingPrefs.put("enablePage", false);
+        options.setExperimentalOption("perfLoggingPrefs", perfLoggingPrefs);
+    }
+
+    /** Thrown when the browser is told to open a refused URL, or a navigation ended on a refused URL or address. */
+    public static class NavigationBlockedException extends RuntimeException {
+        public NavigationBlockedException(String message) {
+            super(message);
+        }
+    }
+
+    private void checkUrl(String url) {
+        if (urlFilter != null && !urlFilter.test(url)) {
+            throw new NavigationBlockedException("Not opening " + url + ", the URL is refused");
+        }
+    }
+
+    /** Called right before the browser navigates: what the previous page contacted does not concern the next one. */
+    private void startNavigation() {
+        if (remoteAddressFilter == null) {
+            return;
+        }
+        try {
+            driver.manage().logs().get(LogType.PERFORMANCE);
+        } catch (NoSuchSessionException e) {
+            throw e;
+        } catch (Exception e) {
+            // the entries stay in the log and are checked with the next page, which can only refuse it
+            LOGGER.debug("Could not clear the performance log", e);
+        }
+        refusedRemoteAddress = null;
+    }
+
+    /** Throw if the current page may not be used, see {@link #findRefusal()}. */
+    private void verifyNavigation() {
+        String refusal = findRefusal();
+        if (refusal != null) {
+            throw new NavigationBlockedException(refusal);
+        }
+    }
+
+    /**
+     * @return Why the current page may not be used: it is on a refused URL, or a refused address was contacted since the
+     *         last navigation; {@code null} if it may be used.
+     */
+    private String findRefusal() {
+        if (urlFilter != null) {
+            String currentUrl = driver.getCurrentUrl();
+            // the blank page and Chrome's error page for a page that could not be loaded have no content to protect
+            if (currentUrl != null && !currentUrl.startsWith("about:") && !currentUrl.startsWith("chrome-error:") && !urlFilter.test(currentUrl)) {
+                return "the browser ended up on the refused URL " + currentUrl;
+            }
+        }
+        if (remoteAddressFilter != null) {
+            collectRemoteAddresses();
+            if (refusedRemoteAddress != null) {
+                return "the browser contacted the refused address " + refusedRemoteAddress;
+            }
+        }
+        return null;
+    }
+
+    /** Check the addresses in the performance log entries written since the last call. */
+    private void collectRemoteAddresses() {
+        List<LogEntry> entries;
+        try {
+            entries = driver.manage().logs().get(LogType.PERFORMANCE).getAll();
+        } catch (NoSuchSessionException e) {
+            throw e;
+        } catch (Exception e) {
+            // without the log nothing can be verified, so nothing is used
+            LOGGER.error("Could not read the performance log, was it turned on with enableRemoteAddressLog?", e);
+            refusedRemoteAddress = "unknown (performance log not readable)";
+            return;
+        }
+        for (LogEntry entry : entries) {
+            if (refusedRemoteAddress != null) {
+                return;
+            }
+            for (String address : getRemoteAddresses(entry.getMessage())) {
+                if (!isAllowedRemoteAddress(address)) {
+                    refusedRemoteAddress = address;
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * @return The addresses the browser connected to according to one performance log message: the one of a response,
+     *         or of the response that redirected a request.
+     */
+    static List<String> getRemoteAddresses(String message) {
+        List<String> addresses = new ArrayList<>();
+        if (message == null || !message.contains("\"remoteIPAddress\"")) {
+            return addresses;
+        }
+        JsonObject json = JsonObject.tryParse(message);
+        if (json == null) {
+            return addresses;
+        }
+        String method = json.tryQueryString("message/method");
+        String address = null;
+        if ("Network.responseReceived".equals(method)) {
+            address = json.tryQueryString("message/params/response/remoteIPAddress");
+        } else if ("Network.requestWillBeSent".equals(method)) {
+            address = json.tryQueryString("message/params/redirectResponse/remoteIPAddress");
+        }
+        if (address != null) {
+            addresses.add(address);
+        }
+        return addresses;
+    }
+
+    boolean isAllowedRemoteAddress(String address) {
+        if (address.isEmpty()) {
+            // no connection of its own, e.g. a response served by a service worker or a data: URL
+            return true;
+        }
+        String literal = address.startsWith("[") && address.endsWith("]") ? address.substring(1, address.length() - 1) : address;
+        // only parse IP literals, InetAddress would look up anything else in DNS
+        if (!literal.matches("[0-9a-fA-F.:]+") || !(literal.contains(".") || literal.contains(":"))) {
+            return false;
+        }
+        try {
+            return remoteAddressFilter.test(InetAddress.getByName(literal));
+        } catch (UnknownHostException e) {
+            return false;
+        }
+    }
+
+    public Predicate<String> getUrlFilter() {
+        return urlFilter;
+    }
+
+    /** See {@link #urlFilter}. */
+    public void setUrlFilter(Predicate<String> urlFilter) {
+        this.urlFilter = urlFilter;
+    }
+
+    public Predicate<InetAddress> getRemoteAddressFilter() {
+        return remoteAddressFilter;
+    }
+
+    /** See {@link #remoteAddressFilter}. */
+    public void setRemoteAddressFilter(Predicate<InetAddress> remoteAddressFilter) {
+        this.remoteAddressFilter = remoteAddressFilter;
     }
 
     @Override
@@ -667,6 +873,10 @@ public class RenderingDocumentRetriever extends JsEnabledDocumentRetriever {
                     recordNavigationOutcome(null);
                 } catch (NoSuchSessionException e) {
                     throw e; // Rethrow to let the pool handle it
+                } catch (NavigationBlockedException e) {
+                    // the driver did its job, the page is just not wanted
+                    LOGGER.warn("Not retrieving {}: {}", url, e.getMessage());
+                    recordNavigationOutcome(null);
                 } catch (Exception e) {
                     LOGGER.error("problem opening page " + url, e);
                     recordNavigationOutcome(e);
