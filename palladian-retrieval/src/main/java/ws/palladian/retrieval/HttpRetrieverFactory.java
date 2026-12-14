@@ -2,6 +2,7 @@ package ws.palladian.retrieval;
 
 import org.apache.commons.lang3.Validate;
 
+import org.apache.hc.client5.http.DnsResolver;
 import org.apache.hc.client5.http.impl.io.ManagedHttpClientConnectionFactory;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.socket.ConnectionSocketFactory;
@@ -12,6 +13,9 @@ import org.apache.hc.core5.http.config.Http1Config;
 import org.apache.hc.core5.http.config.Registry;
 import org.apache.hc.core5.http.config.RegistryBuilder;
 import org.apache.hc.core5.http.io.SocketConfig;
+import org.apache.hc.core5.pool.PoolConcurrencyPolicy;
+import org.apache.hc.core5.pool.PoolReusePolicy;
+import org.apache.hc.core5.util.TimeValue;
 import ws.palladian.helper.functional.Factory;
 
 import javax.net.ssl.SSLContext;
@@ -93,6 +97,25 @@ public class HttpRetrieverFactory implements Factory<HttpRetriever>, Closeable {
      *                               have Internetführerschein advanced level before messing around with these functionalities.
      */
     public HttpRetrieverFactory(int numConnections, int numConnectionsPerRoute, boolean acceptAllCerts) {
+        this(numConnections, numConnectionsPerRoute, acceptAllCerts, null);
+    }
+
+    /**
+     * Create a new instance with a custom DNS resolver. For direct connections, the connection manager connects to
+     * exactly the addresses the resolver returns, for the initial request and every redirect hop, so the resolver can be
+     * used to restrict which addresses may be contacted (e.g. to prevent requests to internal networks).
+     * <p>
+     * This does not hold for requests through a proxy (see {@link HttpRetriever#setProxyProvider(ProxyProvider)}): the
+     * resolver is only asked for the proxy host, the proxy resolves and connects to the destination of the initial
+     * request and of every redirect itself. Proxied requests need destination filtering at the proxy.
+     *
+     * @param numConnections         The maximum number of simultaneous connections for the connection pool.
+     * @param numConnectionsPerRoute The maximum number of simultaneous connections per route for the connection pool.
+     * @param acceptAllCerts         <code>true</code> to accept all SSL certificates.
+     * @param dnsResolver            The resolver for the host names of direct connections and of proxy hosts, or
+     *                               <code>null</code> to use the system default.
+     */
+    public HttpRetrieverFactory(int numConnections, int numConnectionsPerRoute, boolean acceptAllCerts, DnsResolver dnsResolver) {
         SSLConnectionSocketFactory socketFactory;
         if (acceptAllCerts) {
             try {
@@ -119,7 +142,8 @@ public class HttpRetrieverFactory implements Factory<HttpRetriever>, Closeable {
         // "Maximum line length limit exceeded"
         Http1Config http1Config = Http1Config.custom().setMaxLineLength(-1).build();
         ManagedHttpClientConnectionFactory connectionFactory = ManagedHttpClientConnectionFactory.builder().http1Config(http1Config).build();
-        connectionManager = new PoolingHttpClientConnectionManager(registry, connectionFactory);
+        connectionManager = new PoolingHttpClientConnectionManager(registry, PoolConcurrencyPolicy.STRICT, PoolReusePolicy.LIFO, TimeValue.NEG_ONE_MILLISECOND, null,
+                dnsResolver, connectionFactory);
         connectionManager.setMaxTotal(numConnections);
         connectionManager.setDefaultMaxPerRoute(numConnectionsPerRoute);
     }
