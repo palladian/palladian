@@ -101,14 +101,19 @@ public class HttpRetrieverFactory implements Factory<HttpRetriever>, Closeable {
     }
 
     /**
-     * Create a new instance with a custom DNS resolver. The connection manager connects to exactly the addresses the
-     * resolver returns, for the initial request, every redirect hop and the proxy host, so the resolver can be used to
-     * restrict which addresses may be contacted at all (e.g. to prevent requests to internal networks).
+     * Create a new instance with a custom DNS resolver. For direct connections, the connection manager connects to
+     * exactly the addresses the resolver returns, for the initial request and every redirect hop, so the resolver can be
+     * used to restrict which addresses may be contacted (e.g. to prevent requests to internal networks).
+     * <p>
+     * This does not hold for requests through a proxy (see {@link HttpRetriever#setProxyProvider(ProxyProvider)}): the
+     * resolver is only asked for the proxy host, the proxy resolves and connects to the destination of the initial
+     * request and of every redirect itself. Proxied requests need destination filtering at the proxy.
      *
      * @param numConnections         The maximum number of simultaneous connections for the connection pool.
      * @param numConnectionsPerRoute The maximum number of simultaneous connections per route for the connection pool.
      * @param acceptAllCerts         <code>true</code> to accept all SSL certificates.
-     * @param dnsResolver            The resolver for host names, or <code>null</code> to use the system default.
+     * @param dnsResolver            The resolver for the host names of direct connections and of proxy hosts, or
+     *                               <code>null</code> to use the system default.
      */
     public HttpRetrieverFactory(int numConnections, int numConnectionsPerRoute, boolean acceptAllCerts, DnsResolver dnsResolver) {
         SSLConnectionSocketFactory socketFactory;
