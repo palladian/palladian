@@ -3,6 +3,8 @@ package ws.palladian.retrieval;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.SystemDefaultDnsResolver;
 import org.junit.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,11 +12,15 @@ import ws.palladian.helper.collection.CollectionHelper;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 
 import static org.junit.Assert.assertEquals;
@@ -26,6 +32,9 @@ public class HttpRetrieverTest {
 
     /** {@code <p>Brotli decoded: café</p>}, compressed with the brotli CLI. */
     private static final String BROTLI_BODY = "jw2APHA+QnJvdGxpIGRlY29kZWQ6IGNhZsOpPC9wPgM=";
+
+    /** A host name that does not exist in DNS, resolved only by the custom resolver in the tests. */
+    private static final String REDIRECT_HOST = "redirect-target.invalid";
 
     private HttpServer httpServer;
 
@@ -58,6 +67,15 @@ public class HttpRetrieverTest {
                 try (OutputStream out = exchange.getResponseBody()) {
                     out.write(body);
                 }
+            }
+        });
+        // redirects to a host name that only the test's DNS resolver knows
+        httpServer.createContext("/redirect", new HttpHandler() {
+            @Override
+            public void handle(HttpExchange exchange) throws IOException {
+                exchange.getResponseHeaders().add("Location", "http://" + REDIRECT_HOST + ":" + port + "/brotli");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
             }
         });
         httpServer.setExecutor(Executors.newSingleThreadExecutor());
@@ -96,6 +114,54 @@ public class HttpRetrieverTest {
         assertEquals(200, result.getStatusCode());
         assertEquals("gzip, x-gzip, deflate, br", result.getHeaderString("X-Received-Accept-Encoding"));
         assertEquals("<p>Brotli decoded: café</p>", result.getStringContent());
+    }
+
+    /** The custom resolver is asked for the initial host and every redirect hop, and the connection goes to the address it returns. */
+    @Test
+    public void testCustomDnsResolverIsUsedForRedirects() throws HttpException {
+        List<String> resolvedHosts = new CopyOnWriteArrayList<>();
+        DnsResolver dnsResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) throws UnknownHostException {
+                resolvedHosts.add(host);
+                if (REDIRECT_HOST.equals(host)) {
+                    return new InetAddress[]{InetAddress.getLoopbackAddress()};
+                }
+                return SystemDefaultDnsResolver.INSTANCE.resolve(host);
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) throws UnknownHostException {
+                return SystemDefaultDnsResolver.INSTANCE.resolveCanonicalHostname(host);
+            }
+        };
+        try (HttpRetrieverFactory factory = new HttpRetrieverFactory(1, 1, false, dnsResolver)) {
+            HttpResult result = factory.create().httpGet("http://localhost:" + port + "/redirect");
+            assertEquals(200, result.getStatusCode());
+            assertEquals("<p>Brotli decoded: café</p>", result.getStringContent());
+        }
+        assertEquals(Arrays.asList("localhost", REDIRECT_HOST), resolvedHosts);
+    }
+
+    /** A resolver refusing a host makes the request fail before any connection is opened. */
+    @Test(expected = HttpException.class)
+    public void testCustomDnsResolverCanRefuseHost() throws HttpException {
+        DnsResolver refusingResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) throws UnknownHostException {
+                throw new UnknownHostException("refused: " + host);
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) throws UnknownHostException {
+                throw new UnknownHostException("refused: " + host);
+            }
+        };
+        try (HttpRetrieverFactory factory = new HttpRetrieverFactory(1, 1, false, refusingResolver)) {
+            HttpRetriever httpRetriever = factory.create();
+            httpRetriever.setNumRetries(0);
+            httpRetriever.httpGet("http://localhost:" + port + "/brotli");
+        }
     }
 
     @Test(timeout = 5000, expected = HttpException.class)
